@@ -50,9 +50,14 @@ class MainActivity : AppCompatActivity() {
     private var inSearch: Boolean = false   // 是否处于搜索结果/加载/错误状态
     private var currentFilter: String = TYPE_ALL
     private var checking: Boolean = false   // 是否正在批量检测
+    @Volatile
+    private var checkToken: Int = 0         // 开始新搜索/回主页/重新检测时递增，旧检测结果作废
 
     companion object {
         private const val TYPE_ALL = "__all__"
+        // 每批条数：后端串行检测单条最长约 12s，且 Go 服务 WriteTimeout 默认 60s，
+        // 4 条最坏约 48s，留出余量避免中途被服务端切断连接。
+        private const val CHECK_BATCH_SIZE = 4
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -140,6 +145,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 清空搜索，返回初始主页 */
     private fun goHome() {
+        cancelValidCheck()
         currentQuery = ""
         inSearch = false
         allResults = emptyList()
@@ -157,6 +163,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.input_keyword, Toast.LENGTH_SHORT).show()
             return
         }
+        cancelValidCheck()
         currentQuery = kw
         Prefs.addHistory(this, kw)
         inSearch = true
@@ -227,66 +234,108 @@ class MainActivity : AppCompatActivity() {
         adapter.submit(filtered)
     }
 
+    /** 作废正在进行的检测（重新搜索 / 回主页时调用），让其在下一批前停止并丢弃回调 */
+    private fun cancelValidCheck() {
+        checkToken++
+        checking = false
+    }
+
     /**
      * 手动批量检测：只检测当前选中类型的结果（adapter.currentItems() 即筛选后列表）。
-     * 每 20 条一批调用 /api/check/links，失效项从列表移除，有效项打徽标。
+     * 每 4 条一批调用 /api/check/links（后端串行检测 + 60s 写超时，批太大会被服务端切断），
+     * 每批返回后立即刷新列表：有效项打「✓ 有效」徽标，失效项立即移除；中途失败保留已检测结果。
      */
     private fun runValidCheck() {
         val targets = adapter.currentItems()
         if (targets.isEmpty() || checking) return
         checking = true
+        val token = ++checkToken
         val base = Prefs.getServerUrl(this)
 
         executor.execute {
-            val removedKeys = mutableSetOf<Pair<String, String>>()
-            val validKeys = mutableSetOf<Pair<String, String>>()
+            val chunks = targets.chunked(CHECK_BATCH_SIZE)
+            var done = 0
+            var removedTotal = 0
+            var failure: String? = null
             try {
-                val chunks = targets.chunked(20)
-                chunks.forEachIndexed { idx, chunk ->
-                    mainHandler.post {
-                        textCount.text = getString(
-                            R.string.checking_progress,
-                            idx * 20 + chunk.size, targets.size
-                        )
-                    }
+                for ((idx, chunk) in chunks.withIndex()) {
+                    if (token != checkToken) return@execute
                     val results = Api.checkLinksBatch(base, chunk.map { it.type to it.url })
+                    if (token != checkToken) return@execute
+
+                    val removed = mutableSetOf<Pair<String, String>>()
+                    val valid = mutableSetOf<Pair<String, String>>()
                     chunk.zip(results).forEach { (item, r) ->
                         when {
-                            Api.isValidState(r.state) -> validKeys.add(item.type to item.url)
-                            Api.isRemovableState(r.state) -> removedKeys.add(item.type to item.url)
+                            Api.isValidState(r.state) -> valid.add(item.type to item.url)
+                            Api.isRemovableState(r.state) -> removed.add(item.type to item.url)
                             // locked（要提取码）/ unsupported（不支持检测）等：保留但不打徽标
+                        }
+                    }
+                    done += chunk.size
+                    removedTotal += removed.size
+                    val isLast = idx == chunks.lastIndex
+                    val progressDone = done
+                    // 每批检测完立刻上屏
+                    mainHandler.post {
+                        if (token != checkToken) return@post
+                        applyCheckResults(removed, valid)
+                        if (!isLast) {
+                            textCount.text = getString(
+                                R.string.checking_progress, progressDone, targets.size
+                            )
                         }
                     }
                 }
             } catch (e: Exception) {
-                mainHandler.post {
-                    checking = false
-                    Toast.makeText(
-                        this,
-                        getString(R.string.test_fail, e.message ?: e.javaClass.simpleName),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    textCount.text = getString(R.string.result_count, adapter.itemCount)
-                }
-                return@execute
+                failure = e.message ?: e.javaClass.simpleName
             }
 
+            val checkedCount = done
+            val removedCount = removedTotal
+            val errorMsg = failure
             mainHandler.post {
+                if (token != checkToken) return@post
                 checking = false
-                // 移除失效链接；检测通过的打「有效」标志（保持当前类型筛选）
-                allResults = allResults
-                    .filterNot { (it.type to it.url) in removedKeys }
-                    .map { if ((it.type to it.url) in validKeys) it.copy(valid = true) else it }
-                val visible = if (currentFilter == TYPE_ALL) allResults
-                else allResults.filter { it.type == currentFilter }
-                adapter.submit(visible)
-                buildChips(allResults.groupingBy { it.type }.eachCount())
-                textCount.text = if (removedKeys.isEmpty()) {
-                    getString(R.string.all_valid)
+                if (errorMsg != null) {
+                    Toast.makeText(
+                        this,
+                        getString(
+                            R.string.check_failed_partial,
+                            errorMsg, checkedCount, targets.size
+                        ),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    textCount.text = getString(R.string.result_count, adapter.itemCount)
                 } else {
-                    getString(R.string.removed_invalid, removedKeys.size)
+                    textCount.text = if (removedCount == 0) {
+                        getString(R.string.all_valid)
+                    } else {
+                        getString(R.string.removed_invalid, removedCount)
+                    }
                 }
             }
+        }
+    }
+
+    /** 把一批检测结果立即应用到列表：移除失效项、给有效项打标（保持当前类型筛选） */
+    private fun applyCheckResults(
+        removedKeys: Set<Pair<String, String>>,
+        validKeys: Set<Pair<String, String>>
+    ) {
+        if (removedKeys.isEmpty() && validKeys.isEmpty()) return
+        allResults = allResults
+            .filterNot { (it.type to it.url) in removedKeys }
+            .map { if ((it.type to it.url) in validKeys) it.copy(valid = true) else it }
+        // 当前筛选类型的链接全被移除时回到「全部」，避免停在空列表
+        if (currentFilter != TYPE_ALL && allResults.none { it.type == currentFilter }) {
+            currentFilter = TYPE_ALL
+        }
+        val visible = if (currentFilter == TYPE_ALL) allResults
+        else allResults.filter { it.type == currentFilter }
+        adapter.submit(visible)
+        if (removedKeys.isNotEmpty()) {
+            buildChips(allResults.groupingBy { it.type }.eachCount())
         }
     }
 
@@ -367,6 +416,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelValidCheck()
         super.onDestroy()
         executor.shutdown()
     }

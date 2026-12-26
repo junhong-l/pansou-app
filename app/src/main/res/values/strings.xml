@@ -51,6 +51,7 @@
     <string name="input_keyword">请先输入关键词</string>
     <string name="clear_desc">清空并返回主页</string>
     <string name="checking_progress">检测中 %1$d/%2$d…</string>
+    <string name="check_failed_partial">连接失败：%1$s（已检测 %2$d/%3$d）</string>
     <string name="removed_invalid">已移除 %1$d 条无效链接</string>
     <string name="all_valid">全部链接有效</string>
     <string name="valid_badge">✓ 有效</string>

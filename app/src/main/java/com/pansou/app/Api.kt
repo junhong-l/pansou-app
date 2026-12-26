@@ -2,6 +2,7 @@ package com.pansou.app
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -179,6 +180,25 @@ object Api {
      */
     fun checkLinksBatch(baseUrl: String, items: List<Pair<String, String>>): List<CheckResult> {
         if (items.isEmpty()) return emptyList()
+        // 网络抖动 / 连接被重置时重试一次；HTTP 错误（非 200）不重试
+        var lastError: IOException? = null
+        for (attempt in 1..2) {
+            try {
+                return checkLinksBatchOnce(baseUrl, items)
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt < 2) {
+                    try { Thread.sleep(800) } catch (ie: InterruptedException) { Thread.currentThread().interrupt() }
+                }
+            }
+        }
+        throw lastError ?: IOException("检测请求失败")
+    }
+
+    private fun checkLinksBatchOnce(
+        baseUrl: String,
+        items: List<Pair<String, String>>
+    ): List<CheckResult> {
         val endpoint = baseUrl.trimEnd('/') + "/api/check/links"
         val arr = JSONArray()
         items.forEach { (type, url) ->
@@ -188,7 +208,9 @@ object Api {
 
         val conn = URL(endpoint).openConnection() as HttpURLConnection
         conn.connectTimeout = 10000
-        conn.readTimeout = 60000
+        // 后端逐条串行检测（单条上限约 12s），且 Go 服务 WriteTimeout 默认 60s：
+        // 每批必须控制在 60s 内完成，配合调用方每批 4 条（最坏约 48s）。
+        conn.readTimeout = 55000
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json")
